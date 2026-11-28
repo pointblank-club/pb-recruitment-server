@@ -625,11 +625,9 @@ func (s *SubmissionStore) CheckRunCapacity(ctx context.Context, userID, contestI
 	if s == nil || s.db == nil {
 		return errors.New("run capacity database unavailable")
 	}
-	// Reserve before checking backlog so a Run burst checks it at most once per second.
-	// shortcut: admitted Runs may finish ahead of new submits; measure judge capacity before raising this limit.
-	if err := s.CheckSubmissionRateLimit(ctx, "run:capacity", 1); err != nil {
-		return err
-	}
+	// No fleet-wide gate here: one shared Run per second, refused whenever any
+	// submission was pending, turned away most Runs during a live contest while
+	// Judge0 sat idle. The per-user cooldown and Judge0's own queue bound Runs.
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -673,13 +671,6 @@ func (s *SubmissionStore) CheckRunCapacity(ctx context.Context, userID, contestI
 		if err := admitContestRegistrationInTx(ctx, tx, contestID, userID, generation); err != nil {
 			return err
 		}
-	}
-	var pending bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM submissions WHERE type='code' AND status='pending')`).Scan(&pending); err != nil {
-		return fmt.Errorf("check run capacity: %w", err)
-	}
-	if pending {
-		return common.ErrRateLimitExceeded
 	}
 	return tx.Commit()
 }
