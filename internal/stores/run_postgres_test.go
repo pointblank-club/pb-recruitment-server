@@ -206,27 +206,32 @@ func TestRunAuthenticationAndInvalidInput(t *testing.T) {
 	}
 }
 
-func TestRunCapacityAcrossUsersAndBacklogPostgres(t *testing.T) {
+func TestRunAcrossUsersAndBacklogPostgres(t *testing.T) {
 	db := postgresTestDB(t)
-	contest := runContestFixture(t, db, "alice", "bob", "carol", "dave")
+	contest := runContestFixture(t, db, "alice", "bob", "carol")
 	var dispatches atomic.Int32
 	started, finish := make(chan struct{}), make(chan struct{})
 	var release sync.Once
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			if dispatches.Add(1) == 1 {
+			n := dispatches.Add(1)
+			if n == 1 {
 				close(started)
 			}
 			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`[{"token":"run-job"}]`))
+			fmt.Fprintf(w, `[{"token":"run-job-%d"}]`, n)
 			return
 		}
-		select {
-		case <-finish:
-		case <-r.Context().Done():
-			return
+		token := r.URL.Query().Get("tokens")
+		// Only the first Run stays in flight; later Runs finish at once.
+		if token == "run-job-1" {
+			select {
+			case <-finish:
+			case <-r.Context().Done():
+				return
+			}
 		}
-		w.Write([]byte(`{"submissions":[{"token":"run-job","status":{"id":3},"stdout":null,"stderr":null,"compile_output":null}]}`))
+		fmt.Fprintf(w, `{"submissions":[{"token":%q,"status":{"id":3},"stdout":null,"stderr":null,"compile_output":null}]}`, token)
 	}))
 	defer func() {
 		release.Do(func() { close(finish) })
@@ -238,12 +243,6 @@ func TestRunCapacityAcrossUsersAndBacklogPostgres(t *testing.T) {
 		controller := controllers.NewSubmissionController(services.NewSubmissionService(storage, nil, judge0.NewClient()), services.NewContestService(storage, nil), nil)
 		return runRequest(t, controller, httptest.NewRequest(http.MethodPost, "/submission/run", strings.NewReader(fmt.Sprintf(`{"contest_id":%q,"language":"python","code":"pass"}`, contest))), user)
 	}
-	setCapacity := func(value string) {
-		t.Helper()
-		if _, err := db.Exec(`UPDATE submission_rate_limits SET last_submission_at=` + value + ` WHERE user_id='run:capacity'`); err != nil {
-			t.Fatal(err)
-		}
-	}
 	first := make(chan *httptest.ResponseRecorder, 1)
 	go func() { first <- request("alice") }()
 	select {
@@ -251,107 +250,20 @@ func TestRunCapacityAcrossUsersAndBacklogPostgres(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("first Run did not dispatch")
 	}
-	// Freeze the cooldown so a slow race-enabled test cannot cross its second boundary.
-	setCapacity("floor(extract(epoch from clock_timestamp()))::bigint+60")
-	if w := request("bob"); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "5" {
-		t.Fatal("second replica bypassed fleet limit", w.Code, w.Body.String())
+	if w := request("bob"); w.Code != http.StatusOK || dispatches.Load() != 2 {
+		t.Fatal("another user's Run in flight blocked this Run", w.Code, w.Body.String())
 	}
-	_, _, _, sub, _ := executionFixture(t, db, 0)
-	setCapacity("0")
-	if w := request("carol"); w.Code != http.StatusTooManyRequests || dispatches.Load() != 1 {
-		t.Fatal("Run bypassed pending parent without executions", w.Code, dispatches.Load())
+	executionFixture(t, db, 0)
+	if w := request("carol"); w.Code != http.StatusOK || dispatches.Load() != 3 {
+		t.Fatal("a pending code submission blocked Run", w.Code, w.Body.String())
 	}
-	if _, err := db.Exec(`UPDATE submissions SET status='accepted' WHERE id=$1`, sub); err != nil {
-		t.Fatal(err)
+	if w := request("carol"); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "5" || dispatches.Load() != 3 {
+		t.Fatal("per-user cooldown bypassed", w.Code, dispatches.Load())
 	}
 	release.Do(func() { close(finish) })
 	if w := <-first; w.Code != http.StatusOK {
 		t.Fatal("admitted Run lost its response", w.Code, w.Body.String())
 	}
-	setCapacity("0")
-	if w := request("dave"); w.Code != http.StatusOK || dispatches.Load() != 2 {
-		t.Fatal("Run did not resume after backlog drained", w.Code, dispatches.Load())
-	}
-	setCapacity("0")
-	if w := request("dave"); w.Code != http.StatusTooManyRequests || dispatches.Load() != 2 {
-		t.Fatal("per-user cooldown bypassed", w.Code, dispatches.Load())
-	}
-}
-
-func TestRunCapacityAfterLockWaitPostgres(t *testing.T) {
-	db := postgresTestDB(t)
-	contest := runContestFixture(t, db, "alice", "bob")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if _, err := db.ExecContext(ctx, `INSERT INTO submission_rate_limits VALUES('run:capacity',0)`); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `SELECT user_id FROM submission_rate_limits WHERE user_id='run:capacity' FOR UPDATE`); err != nil {
-		t.Fatal(err)
-	}
-	var dispatches atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			dispatches.Add(1)
-			w.WriteHeader(http.StatusCreated)
-			w.Write([]byte(`[{"token":"job"}]`))
-			return
-		}
-		w.Write([]byte(`{"submissions":[{"token":"job","status":{"id":3},"stdout":null,"stderr":null,"compile_output":null}]}`))
-	}))
-	defer server.Close()
-	t.Setenv("JUDGE0_URL", server.URL)
-	responses := make(chan *httptest.ResponseRecorder, 2)
-	for i, user := range []string{"alice", "bob"} {
-		storage := stores.NewStorage(db)
-		controller := controllers.NewSubmissionController(services.NewSubmissionService(storage, nil, judge0.NewClient()), services.NewContestService(storage, nil), nil)
-		go func() {
-			req := httptest.NewRequest(http.MethodPost, "/submission/run", strings.NewReader(fmt.Sprintf(`{"contest_id":%q,"language":"python","code":"pass"}`, contest))).WithContext(ctx)
-			responses <- runRequest(t, controller, req, user)
-		}()
-		// Both requests must reach the locked UPSERT in different database seconds.
-		for {
-			var blocked int
-			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity WHERE datname=current_database()
-				AND wait_event_type='Lock' AND query LIKE '%INSERT INTO submission_rate_limits%'`).Scan(&blocked); err != nil {
-				t.Fatal(err)
-			}
-			if blocked >= i+1 {
-				break
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		if _, err := db.ExecContext(ctx, `SELECT pg_sleep(1.1)`); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var releasedSecond int64
-	if err := tx.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&releasedSecond); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		response := <-responses
-		if response.Code != http.StatusOK && response.Code != http.StatusTooManyRequests {
-			t.Fatal(response.Code, response.Body.String())
-		}
-	}
-	var storedSecond, finishedSecond int64
-	if err := db.QueryRowContext(ctx, `SELECT last_submission_at,floor(extract(epoch FROM clock_timestamp()))::bigint
-		FROM submission_rate_limits WHERE user_id='run:capacity'`).Scan(&storedSecond, &finishedSecond); err != nil {
-		t.Fatal(err)
-	}
-	if storedSecond < releasedSecond || dispatches.Load() < 1 || int64(dispatches.Load()) > finishedSecond-releasedSecond+1 {
-		t.Fatalf("stale admission after lock wait: released=%d stored=%d finished=%d dispatches=%d", releasedSecond, storedSecond, finishedSecond, dispatches.Load())
-	}
-	assertNoRunWrites(t, db)
 }
 
 func TestRunResultsPostgres(t *testing.T) {
@@ -377,9 +289,6 @@ func TestRunResultsPostgres(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			contest := runContestFixture(t, db, tc.name)
-			if _, err := db.Exec(`DELETE FROM submission_rate_limits WHERE user_id='run:capacity'`); err != nil {
-				t.Fatal(err)
-			}
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			var posts, polls atomic.Int32

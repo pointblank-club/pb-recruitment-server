@@ -48,10 +48,6 @@ func TestLiveJudge0Smoke(t *testing.T) {
 		{"CPU timeout", "python", "while True: pass\n", "", "tle", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// This smoke test checks execution; admission is covered with a disposable fake judge.
-			if _, err := db.Exec(`DELETE FROM submission_rate_limits WHERE user_id='run:capacity'`); err != nil {
-				t.Fatal(err)
-			}
 			contest := runContestFixture(t, db, "live-smoke-"+tc.name)
 			body, _ := json.Marshal(dto.RunRequest{ContestID: contest, Language: tc.language, Code: tc.code, Stdin: tc.stdin})
 			start := time.Now()
